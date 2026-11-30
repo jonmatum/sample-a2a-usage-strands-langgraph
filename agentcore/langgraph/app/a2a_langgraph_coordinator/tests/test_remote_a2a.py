@@ -6,10 +6,14 @@ import json
 import unittest
 
 from remote_a2a import (
+    RemoteLink,
+    RemoteLinkStore,
     RemoteSpecialistError,
     build_message_send_request,
+    new_runtime_session_id,
     normalize_state,
     parse_remote_response,
+    validate_agent_card,
 )
 
 
@@ -21,7 +25,13 @@ def task_response(state: str, artifacts: list[dict] | None = None, status_text: 
         {
             "jsonrpc": "2.0",
             "id": "1",
-            "result": {"kind": "task", "id": "task-1", "status": status, "artifacts": artifacts or []},
+            "result": {
+                "kind": "task",
+                "id": "task-1",
+                "contextId": "ctx-1",
+                "status": status,
+                "artifacts": artifacts or [],
+            },
         }
     )
 
@@ -38,6 +48,7 @@ class ParseTests(unittest.TestCase):
 
         self.assertEqual(result.state, "completed")
         self.assertEqual(result.task_id, "task-1")
+        self.assertEqual(result.context_id, "ctx-1")
         self.assertEqual(
             [(a.name, a.text) for a in result.artifacts], [("architecture-rationale", "R"), ("decision-summary", "D")]
         )
@@ -88,6 +99,59 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(payload["jsonrpc"], "2.0")
         self.assertEqual(payload["method"], "message/send")
         self.assertEqual(payload["params"]["message"]["parts"], [{"kind": "text", "text": "hello"}])
+
+
+class ContinuationRequestTests(unittest.TestCase):
+    def test_task_and_context_ids_are_sent_on_the_message(self) -> None:
+        message = json.loads(build_message_send_request("more", "t-1", "c-1"))["params"]["message"]
+
+        self.assertEqual((message["taskId"], message["contextId"]), ("t-1", "c-1"))
+
+    def test_ids_are_omitted_for_a_new_task(self) -> None:
+        message = json.loads(build_message_send_request("hello"))["params"]["message"]
+
+        self.assertNotIn("taskId", message)
+        self.assertNotIn("contextId", message)
+
+
+class AgentCardTests(unittest.TestCase):
+    def test_usable_card_returns_its_name(self) -> None:
+        self.assertEqual(validate_agent_card({"agentCard": {"name": "Specialist"}}), "Specialist")
+
+    def test_card_delivered_as_a_json_string_is_accepted(self) -> None:
+        self.assertEqual(validate_agent_card({"agentCard": json.dumps({"name": "S"})}), "S")
+
+    def test_unusable_responses_raise(self) -> None:
+        for response in (
+            None,
+            "text",
+            {},
+            {"agentCard": None},
+            {"agentCard": []},
+            {"agentCard": "not json"},
+            {"agentCard": {"description": "no name"}},
+            {"agentCard": {"name": ""}},
+            {"agentCard": {"name": 7}},
+        ):
+            with self.subTest(response=response), self.assertRaisesRegex(RemoteSpecialistError, "unusable AgentCard"):
+                validate_agent_card(response)
+
+
+class LinkStoreTests(unittest.TestCase):
+    def test_put_get_discard(self) -> None:
+        store = RemoteLinkStore()
+        link = RemoteLink("ctx", "rt", "rc", "session")
+
+        store.put("task", link)
+        self.assertIs(store.get("task"), link)
+        self.assertEqual(len(store), 1)
+        store.discard("task")
+        store.discard("task")  # discarding twice is harmless
+        self.assertIsNone(store.get("task"))
+
+    def test_session_ids_meet_the_agentcore_length_minimum(self) -> None:
+        self.assertGreaterEqual(len(new_runtime_session_id()), 33)
+        self.assertNotEqual(new_runtime_session_id(), new_runtime_session_id())
 
 
 if __name__ == "__main__":
