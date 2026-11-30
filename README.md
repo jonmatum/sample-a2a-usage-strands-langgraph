@@ -32,7 +32,7 @@ Caller
 - Framework independence: LangGraph coordinates; Strands specializes.
 - Deterministic local rehearsal and optional Bedrock-backed Strands practice.
 - LangGraph conditional edges that route on the remote task state.
-- Account-free AgentCore templates that demonstrate IAM-secured delegation and named artifacts with `AWS_IAM` authentication. The `input-required` and resume lifecycle is shown by the local demo only. See [`agentcore/README.md`](agentcore/README.md#what-this-path-demonstrates).
+- Account-free AgentCore templates that demonstrate IAM-secured delegation and named artifacts with `AWS_IAM` authentication. The `input-required` and resume lifecycle works in the AgentCore coordinator only within one runtime session, because the link to the remote task is held in memory. See [`agentcore/README.md`](agentcore/README.md#resume-and-session-limits).
 
 ## Prerequisites
 

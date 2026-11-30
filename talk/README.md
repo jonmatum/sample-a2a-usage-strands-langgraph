@@ -43,7 +43,7 @@ The Strands executor emits `input-required` only when an agent raises an interru
 
 - `session_recommender_tool.py` demonstrates a Strands tool over static JSON.
 - `sample-catalog.json` is synthetic catalog example data, not a prerequisite for A2A.
-- `run_agentcore_demo.py` is a generic, signed invocation helper for a separately deployed AgentCore runtime. It prints the coordinator task state and each named artifact, and exits with status 1 if the task did not complete. It searches all pages of runtimes for one READY runtime with the given prefix. Pass the target at runtime:
+- `run_agentcore_demo.py` is a generic, signed invocation helper for a separately deployed AgentCore runtime. It prints the coordinator task state and each named artifact, and exits with status 1 if the task did not complete. If the coordinator task returns `input-required` and you pass `--document-profile "Document profile: ..."`, it sends that follow-up on the same task and context ID and the same `runtimeSessionId`. Without the option it prints the specialist's request and exits. Resume works only while the coordinator's runtime session is alive (default idle timeout 15 minutes); see [`agentcore/README.md`](../agentcore/README.md#resume-and-session-limits). It searches all pages of runtimes for one READY runtime with the given prefix. Pass the target at runtime:
 
 ```zsh
 uv run python talk/run_agentcore_demo.py \

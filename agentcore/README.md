@@ -10,17 +10,45 @@ The AgentCore templates and the local demo in [`talk/`](../talk/README.md) show 
 
 | Capability | Local demo (`talk/`) | AgentCore templates |
 | --- | --- | --- |
-| AgentCard discovery | Public card fetched over HTTP | Coordinator calls the AgentCore `GetAgentCard` API (best effort, see below) |
-| Task lifecycle with `input-required` and same-task resume | Yes, with the deterministic specialist | No |
+| AgentCard discovery | Public card fetched over HTTP | Coordinator calls the AgentCore `GetAgentCard` API and fails the task before delegating if the card is missing or unusable |
+| Task lifecycle with `input-required` and same-task resume | Yes, with the deterministic specialist | Yes, within the coordinator runtime session lifetime (in-memory link, see [Resume and session limits](#resume-and-session-limits)) |
 | Named artifacts | Yes, streamed | Yes. The coordinator parses the specialist response and re-emits each remote artifact under its own name, next to `coordinator-brief` |
 | IAM-secured delegation (SigV4 through AgentCore) | No, loopback only | Yes |
-| Failure handling | Conditional routing to an error node | Any exception, JSON-RPC error, or failed remote task moves the coordinator task to `failed` with a message |
+| Failure handling | Conditional routing to an error node | Any exception, JSON-RPC error, failed remote task, failed discovery, or missing resume link moves the coordinator task to `failed` with a message |
 
-The coordinator template is stateless and makes one non-streaming `message/send` call. If the specialist answers `input-required`, the coordinator fails the task and quotes the specialist's request, because resuming would require persisting remote task and context IDs. The `input-required` and resume lifecycle is a local-only demonstration.
+The coordinator makes non-streaming `message/send` calls. If the specialist answers `input-required`, the coordinator task enters `input-required` and quotes the specialist's request. A follow-up message on the same coordinator task and context resumes the same remote task. The deployed lifecycle needs a specialist that actually asks for input; the default Strands specialist template wraps a Bedrock-backed agent with `StrandsA2AExecutor`, which emits `input-required` only when an agent raises an interrupt, and the template agent does not. With that specialist the task normally goes straight to `completed`. The resume path is exercised by tests with a mocked specialist, not by a deployed pair.
 
-The default Strands specialist template wraps a Bedrock-backed agent with `StrandsA2AExecutor`, which emits `input-required` only when an agent raises an interrupt, and the template agent does not. In the deployed path the specialist normally returns `completed` with its answer as artifacts.
+Discovery is required. Before the first delegation the coordinator calls `GetAgentCard` for the specialist runtime. An API error (for example a missing `bedrock-agentcore:GetAgentCard` permission) or a response without a usable card (not a mapping, or no non-empty `name`) fails the coordinator task with an `AgentCard discovery failed` or `unusable AgentCard` message, and nothing is sent to the specialist. A resume does not repeat discovery.
 
-Discovery is best effort: if `GetAgentCard` fails, for example because the role lacks permission, the coordinator logs a warning and still delegates.
+## Resume and session limits
+
+On `input-required`, the coordinator records, in process memory, a link from its own task to the remote task:
+
+| Recorded value | Why |
+| --- | --- |
+| Coordinator task ID and context ID (the key) | Match a follow-up to its link |
+| Remote task ID and remote context ID | Continue the same remote A2A task |
+| `runtimeSessionId` used for the specialist | Reach the specialist microVM that holds the remote task |
+
+The caller must also reuse **its** `runtimeSessionId` for the coordinator. `talk/run_agentcore_demo.py` does this and sends the follow-up with `--document-profile`.
+
+How AgentCore sessions behave, from the [session](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-sessions.html) and [lifecycle settings](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-lifecycle-settings.html) documentation:
+
+- Each `runtimeSessionId` gets its own microVM. Requests with the same ID are routed to it (session affinity). Session IDs must be 33 to 256 characters; the code uses UUID4 values (36 characters).
+- A session stops after `idleRuntimeSessionTimeout` (default 900 seconds, range 60 to 28800 for microVM runtimes), after `maxLifetime` (default 28800 seconds), on `StopRuntimeSession`, or if the host is unhealthy. The idle timer resets on every invocation of the session. The maximum lifetime timer does not reset.
+- When a stopped session is invoked again, AgentCore provisions a new microVM for the same session ID. In-memory state from the old microVM is gone. Only data on configured session storage or in services such as AgentCore Memory survives.
+- A second operation on a session that AgentCore is provisioning or tearing down can return a retryable HTTP 409. The coordinator and helper do not retry.
+
+What this means for resume:
+
+- Resume works only while the coordinator session is alive. The coordinator's A2A task store is also in memory, so the task and the link are lost together.
+- The same applies to the specialist session. It is kept alive by each resume call, but if it expired, the specialist no longer has the remote task. The remote JSON-RPC error (for example task not found) fails the coordinator task. The coordinator never starts a replacement remote task silently.
+- A follow-up whose link is missing or whose context does not match fails the coordinator task with `No remote specialist task is recorded for this coordinator task` and does not call the specialist. A follow-up to a task ID the coordinator's task store has never seen is rejected by the A2A server itself with a JSON-RPC error.
+- Defaults give a 15-minute window between the `input-required` response and the follow-up. Raise `idleRuntimeSessionTimeout` on **both** runtimes if a human needs longer, up to the 8 hour limits above.
+- The link store has no size limit or expiry of its own. It is bounded in practice by the single session's lifetime and by links being removed when a task completes or fails.
+- On platform version V2, AgentCore can pin a session to the user identity that created it (the SigV4 `X-Amzn-Bedrock-AgentCore-Runtime-User-Id` header, or a JWT). These templates do not send that header, so sessions are not pinned. Your client backend must keep each user's session IDs separate.
+
+Durable storage (AgentCore Memory, DynamoDB, or runtime session storage) would be required for resume to survive session expiry, a runtime update that replaces sessions, or running more than one session per conversation. It would also have to cover the specialist's task store, which is in memory in the Strands template, so storing the coordinator link alone would not make resume survive a specialist restart. These templates do not add any of it, so they create no new AWS resources and need no extra IAM. Treat resume as a within-session convenience, not a durable workflow.
 
 ## Prerequisites
 
@@ -77,23 +105,25 @@ All templates in [`policies/`](policies/) use placeholders only. Replace them lo
 | Template | Attach to | Purpose |
 | --- | --- | --- |
 | [`runtime-trust-policy.json`](policies/runtime-trust-policy.json) | Both roles (trust policy) | Lets `bedrock-agentcore.amazonaws.com` assume the role, limited by `aws:SourceAccount` and `aws:SourceArn` to prevent confused-deputy use |
-| [`runtime-execution-baseline-policy.json`](policies/runtime-execution-baseline-policy.json) | Both roles | CloudWatch Logs, X-Ray and OpenTelemetry, and AgentCore metrics |
+| [`runtime-execution-baseline-policy.json`](policies/runtime-execution-baseline-policy.json) | Both roles | CloudWatch Logs, X-Ray and OpenTelemetry, AgentCore metrics, and workload identity tokens for this runtime (with an explicit deny for user ID tokens) |
 | [`coordinator-runtime-invoke-policy.json`](policies/coordinator-runtime-invoke-policy.json) | Coordinator | `InvokeAgentRuntime` and `GetAgentCard` on the one specialist runtime and endpoint, plus scoped Bedrock invocation |
 | [`specialist-model-invoke-policy.json`](policies/specialist-model-invoke-policy.json) | Specialist | Scoped Bedrock invocation only. It cannot invoke the coordinator |
 
-Placeholders: `${AWS_REGION}`, `${AWS_ACCOUNT_ID}`, `${RUNTIME_NAME}` (baseline policy), `${SPECIALIST_RUNTIME_ID}`, `${BEDROCK_INFERENCE_PROFILE_ID}`, and `${BEDROCK_FOUNDATION_MODEL_ID}`.
+Placeholders: `${AWS_REGION}`, `${AWS_ACCOUNT_ID}`, `${RUNTIME_NAME}` (baseline policy: log-group and workload-identity name patterns), `${SPECIALIST_RUNTIME_ID}`, `${BEDROCK_INFERENCE_PROFILE_ID}`, and `${BEDROCK_FOUNDATION_MODEL_ID}`.
 
 The baseline policy follows the direct-deploy execution role in [IAM Permissions for AgentCore Runtime](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-permissions.html) (the templates use `CodeZip`), with these differences:
 
 - Bedrock access is split into the scoped model policies instead of the documented `foundation-model/*` wildcard.
 - `xray:*` actions use `Resource: "*"`, as in the documentation. `cloudwatch:PutMetricData` is limited to the `bedrock-agentcore` namespace.
 - ECR permissions are omitted because they apply to container deployments, not `CodeZip`.
-- Workload identity token permissions (`bedrock-agentcore:GetWorkloadAccessToken*`) are omitted. The documentation lists them for the container-image role but not for the direct-deploy role, and these templates call no AgentCore Identity features. Add them, scoped to the `workload-identity-directory` resources shown in the documentation, if you add credential providers. Whether a deployed A2A runtime needs them for anything else was not verified.
+- Workload identity token permissions are included, scoped as the documentation shows: the `workload-identity-directory/default` resource and the `workload-identity/${RUNTIME_NAME}-*` identities of this runtime only. The execution-role documentation lists these actions in the container-image role sample and not in the direct-deploy sample, so this is a deliberate addition beyond what the documentation shows for `CodeZip`. The reason is risk, not a verified need: the documentation describes AgentCore Runtime obtaining workload access tokens itself for JWT-authenticated invocations, these templates use `AWS_IAM` and call no AgentCore Identity features, and nothing in the documentation says a direct-deploy A2A runtime needs the permission. They are included so that adding a credential provider later does not fail on a missing grant. The cost is a small unused permission, limited to this runtime's own identities. If you prefer least privilege for the sample as shipped, delete the `WorkloadIdentityTokensForThisRuntimeOnly` statement.
+- `bedrock-agentcore:GetWorkloadAccessTokenForUserId` is not allowed, although the documentation's sample role lists it. The documentation states that the platform cannot verify the user ID string and recommends, for production, granting only `GetWorkloadAccessTokenForJWT` and explicitly denying the user ID action. The `DenyWorkloadIdentityTokenForCallerSuppliedUserId` statement does the deny, so a broader policy attached later cannot re-enable it. Remove the deny only if you deliberately need user ID tokens in a development account.
+- `bedrock-agentcore:GetWorkloadAccessTokenForUserId` is not allowed, although the documentation's sample role lists it. The documentation states that the platform cannot verify the user ID string and recommends, for production, granting only `GetWorkloadAccessTokenForJWT` and explicitly denying the user ID action. The `DenyWorkloadIdentityTokenForCallerSuppliedUserId` statement does the deny, so a broader policy attached later cannot re-enable it. Remove the deny only if you deliberately need user ID tokens in a development account.
 - `aws-opentelemetry-distro` is installed, so spans need X-Ray and CloudWatch Logs permissions, and `logs:PutResourcePolicy` on the runtime's log group for per-agent span delivery. CloudWatch Transaction Search must be enabled in the account by the deploying identity (see the same documentation page); the execution role does not enable it.
 
-`bedrock-agentcore:GetAgentCard` is a documented IAM action on `runtime` and `runtime-endpoint` resources in the [service authorization reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonbedrockagentcore.html). The coordinator needs it only for discovery. Remove it if you do not want discovery; the coordinator continues without it.
+`bedrock-agentcore:GetAgentCard` is a documented IAM action on `runtime` and `runtime-endpoint` resources in the [service authorization reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonbedrockagentcore.html). Discovery is required, so the coordinator policy grants it, next to `InvokeAgentRuntime`, on exactly the specialist runtime ARN and its `DEFAULT` runtime-endpoint ARN. Without it every coordinator task fails at discovery.
 
-Not verified against a deployment: none of these templates was exercised in AWS. In particular, check in a non-production account that the log-group name pattern used for `logs:PutResourcePolicy` matches the runtime name you register, and that the trust policy conditions admit the runtime.
+Not verified against a deployment: none of these templates was exercised in AWS. In particular, whether a direct-deploy A2A runtime needs the workload identity statement at all (see above), and, check in a non-production account that the log-group name pattern used for `logs:PutResourcePolicy` matches the runtime name you register, and that the trust policy conditions admit the runtime.
 
 Before deployment, render this account-free template locally with your real identifiers, then run IAM Access Analyzer against the rendered policy:
 
@@ -133,7 +163,7 @@ The coordinator calls the specialist with 0.3 JSON-RPC (`message/send`, `kind`-t
 
 The test `tests/test_wire_compat.py` in the coordinator project runs this against the real 1.x server stack, so an SDK upgrade that drops the compatibility layer fails the test. The coordinator also accepts the 1.x enum spelling of states (`TASK_STATE_COMPLETED`) when parsing the specialist response.
 
-Not verified: behavior of a deployed AgentCore runtime end to end. Everything above was checked in-process, not through AgentCore.
+Not verified: behavior of a deployed AgentCore runtime end to end, including session affinity and expiry, the `GetAgentCard` response shape, and resume across two real runtimes. Everything above was checked in-process or with mocks, not through AgentCore.
 
 ## Run the coordinator tests
 
