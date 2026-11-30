@@ -2,9 +2,12 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "InvokeOnlyConfiguredSpecialist",
+      "Sid": "InvokeAndDiscoverOnlyConfiguredSpecialist",
       "Effect": "Allow",
-      "Action": "bedrock-agentcore:InvokeAgentRuntime",
+      "Action": [
+        "bedrock-agentcore:InvokeAgentRuntime",
+        "bedrock-agentcore:GetAgentCard"
+      ],
       "Resource": [
         "arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:runtime/${SPECIALIST_RUNTIME_ID}",
         "arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:runtime/${SPECIALIST_RUNTIME_ID}/runtime-endpoint/DEFAULT"
