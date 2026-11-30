@@ -19,30 +19,37 @@ from uuid import uuid4
 
 import boto3
 
-
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 # The caller supplies the runtime prefix at invocation time; no account-specific
 # runtime name is baked into the public script.
 DEFAULT_PROMPT = (
-    "Design a document retrieval architecture for a curated knowledge catalog. "
-    "Explain the architecture and trade-offs."
+    "Design a document retrieval architecture for a curated knowledge catalog. Explain the architecture and trade-offs."
 )
 
 
+# Artifact name used by earlier versions of the AgentCore coordinator, which
+# wrapped the specialist's whole JSON-RPC response in one artifact. The current
+# coordinator re-emits each remote artifact under its own name, so this unwrap
+# only matters when talking to a coordinator deployed from an older template.
+LEGACY_NESTED_ARTIFACT = "remote-specialist-result"
+
+
 def resolve_runtime_arn(runtime_name_prefix: str) -> str:
-    """Find one READY runtime by caller-supplied name prefix in the configured Region."""
+    """Find one READY runtime by caller-supplied name prefix in the configured Region.
+
+    A paginator follows `nextToken`, so accounts with more than one page of
+    runtimes are searched completely.
+    """
     control = boto3.client("bedrock-agentcore-control", region_name=REGION)
-    response = control.list_agent_runtimes(maxResults=100)
-    matches = [
-        runtime
-        for runtime in response.get("agentRuntimes", [])
-        if runtime["agentRuntimeName"].startswith(runtime_name_prefix)
-        and runtime.get("status") == "READY"
-    ]
-    if len(matches) != 1:
-        raise RuntimeError(
-            f"Expected one READY runtime beginning {runtime_name_prefix!r}; found {len(matches)}."
+    matches = []
+    for page in control.get_paginator("list_agent_runtimes").paginate():
+        matches.extend(
+            runtime
+            for runtime in page.get("agentRuntimes", [])
+            if runtime["agentRuntimeName"].startswith(runtime_name_prefix) and runtime.get("status") == "READY"
         )
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected one READY runtime beginning {runtime_name_prefix!r}; found {len(matches)}.")
     return matches[0]["agentRuntimeArn"]
 
 
@@ -64,8 +71,15 @@ def a2a_request(text: str) -> bytes:
 
 
 def decode_artifacts(response_text: str) -> list[tuple[str, str]]:
-    """Return named A2A artifacts without exposing SDK-specific object types."""
+    """Return named A2A artifacts without exposing SDK-specific object types.
+
+    A JSON-RPC `error` response raises instead of returning an empty list, so a
+    failure is never mistaken for a task with no artifacts.
+    """
     payload: dict[str, Any] = json.loads(response_text)
+    if "error" in payload:
+        error = payload["error"]
+        raise RuntimeError(f"A2A error {error.get('code')}: {error.get('message')}")
     result = payload.get("result", {})
     artifacts = result.get("artifacts", [])
     decoded: list[tuple[str, str]] = []
@@ -75,13 +89,23 @@ def decode_artifacts(response_text: str) -> list[tuple[str, str]]:
     return decoded
 
 
+def decode_task_state(response_text: str) -> str:
+    """Return the coordinator task state from a JSON-RPC response."""
+    return json.loads(response_text).get("result", {}).get("status", {}).get("state", "unknown")
+
+
 def render_artifact(name: str, text: str, limit: int = 1800) -> str:
-    """Flatten a nested remote A2A response for readable sample output."""
-    if name == "strands-a2a-result":
+    """Truncate long text for readable sample output.
+
+    Output from a legacy coordinator that nests a whole remote response in one
+    artifact is unwrapped first.
+    """
+    if name == LEGACY_NESTED_ARTIFACT:
         nested = decode_artifacts(text)
         text = "\n\n".join(f"[{nested_name}]\n{nested_text}" for nested_name, nested_text in nested)
     if len(text) > limit:
-        return f"{text[:limit].rstrip()}\n\n… output truncated for this sample; full artifact is available in the raw response."
+        notice = "… output truncated for this sample; full artifact is available in the raw response."
+        return f"{text[:limit].rstrip()}\n\n{notice}"
     return text
 
 
@@ -110,9 +134,12 @@ def main() -> None:
     artifacts = decode_artifacts(raw)
 
     print(f"Invoked: {runtime_arn}")
+    print(f"Task state: {decode_task_state(raw)}")
     for name, text in artifacts:
         print(f"\n=== {name} ===")
         print(render_artifact(name, text))
+    if decode_task_state(raw) != "completed":
+        raise SystemExit(f"Coordinator task did not complete: {decode_task_state(raw)}")
 
 
 if __name__ == "__main__":
