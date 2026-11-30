@@ -52,6 +52,24 @@
           "cloudwatch:namespace": "bedrock-agentcore"
         }
       }
+    },
+    {
+      "Sid": "WorkloadIdentityTokensForThisRuntimeOnly",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock-agentcore:GetWorkloadAccessToken",
+        "bedrock-agentcore:GetWorkloadAccessTokenForJWT"
+      ],
+      "Resource": [
+        "arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:workload-identity-directory/default",
+        "arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:workload-identity-directory/default/workload-identity/${RUNTIME_NAME}-*"
+      ]
+    },
+    {
+      "Sid": "DenyWorkloadIdentityTokenForCallerSuppliedUserId",
+      "Effect": "Deny",
+      "Action": "bedrock-agentcore:GetWorkloadAccessTokenForUserId",
+      "Resource": "*"
     }
   ]
 }
