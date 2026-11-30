@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import unittest
 from unittest import mock
@@ -91,6 +93,90 @@ class ResolveRuntimeTests(unittest.TestCase):
     def test_runtimes_that_are_not_ready_are_ignored(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "found 0"):
             self.resolve([{"agentRuntimes": [self.runtime("demo_a", "CREATING")]}])
+
+
+def coordinator_response(state: str, text: str = "", artifacts: list[tuple[str, str]] | None = None) -> bytes:
+    result = {
+        "kind": "task",
+        "id": "coord-task",
+        "contextId": "coord-ctx",
+        "status": {"state": state},
+        "artifacts": [{"name": n, "parts": [{"kind": "text", "text": t}]} for n, t in (artifacts or [])],
+    }
+    if text:
+        result["status"]["message"] = {"parts": [{"kind": "text", "text": text}]}
+    return json.dumps({"jsonrpc": "2.0", "id": "1", "result": result}).encode()
+
+
+class TwoStepFlowTests(unittest.TestCase):
+    def run_main(self, responses: list[bytes], *extra_args: str) -> tuple[mock.Mock, str, int | str | None]:
+        runtime = mock.Mock()
+        runtime.invoke_agent_runtime.side_effect = [{"response": [body]} for body in responses]
+        argv = ["run_agentcore_demo.py", "--runtime-prefix", "demo", *extra_args]
+        out = io.StringIO()
+        exit_code = None
+        with (
+            mock.patch("sys.argv", argv),
+            mock.patch.object(demo, "resolve_runtime_arn", return_value="arn:placeholder:runtime/coordinator"),
+            mock.patch.object(demo.boto3, "client", return_value=runtime),
+            contextlib.redirect_stdout(out),
+        ):
+            try:
+                demo.main()
+            except SystemExit as exc:
+                exit_code = exc.code
+        return runtime, out.getvalue(), exit_code
+
+    def test_input_required_is_followed_up_on_the_same_task_context_and_session(self) -> None:
+        runtime, out, code = self.run_main(
+            [
+                coordinator_response("input-required", "Specialist requests input: Need a profile"),
+                coordinator_response("completed", artifacts=[("architecture-rationale", "R")]),
+            ],
+            "--document-profile",
+            "Document profile: 120 records",
+        )
+
+        first, second = (call.kwargs for call in runtime.invoke_agent_runtime.call_args_list)
+        self.assertEqual(first["runtimeSessionId"], second["runtimeSessionId"])
+        self.assertGreaterEqual(len(first["runtimeSessionId"]), 33)
+        first_message = json.loads(first["payload"])["params"]["message"]
+        second_message = json.loads(second["payload"])["params"]["message"]
+        self.assertNotIn("taskId", first_message)
+        self.assertEqual((second_message["taskId"], second_message["contextId"]), ("coord-task", "coord-ctx"))
+        self.assertEqual(second_message["parts"][0]["text"], "Document profile: 120 records")
+        self.assertIn("Specialist requests input: Need a profile", out)
+        self.assertIn("=== architecture-rationale ===", out)
+        self.assertIsNone(code)
+
+    def test_input_required_without_a_profile_stops_with_guidance(self) -> None:
+        runtime, out, code = self.run_main([coordinator_response("input-required", "Need a profile")])
+
+        self.assertEqual(runtime.invoke_agent_runtime.call_count, 1)
+        self.assertIn("--document-profile", code)
+
+    def test_a_completed_first_response_needs_no_follow_up(self) -> None:
+        runtime, out, code = self.run_main(
+            [coordinator_response("completed", artifacts=[("a", "A")])],
+            "--document-profile",
+            "unused",
+        )
+
+        self.assertEqual(runtime.invoke_agent_runtime.call_count, 1)
+        self.assertIsNone(code)
+
+    def test_a_failed_follow_up_exits_with_the_failure_message(self) -> None:
+        runtime, out, code = self.run_main(
+            [
+                coordinator_response("input-required", "Need a profile"),
+                coordinator_response("failed", "No remote specialist task is recorded"),
+            ],
+            "--document-profile",
+            "Document profile: x",
+        )
+
+        self.assertIn("did not complete: failed", code)
+        self.assertIn("No remote specialist task is recorded", code)
 
 
 if __name__ == "__main__":
