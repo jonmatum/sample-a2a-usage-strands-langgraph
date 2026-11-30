@@ -53,29 +53,36 @@ class PolicyTemplateTests(unittest.TestCase):
         self.assertNotIn("InvokeAgentRuntime", text)
         self.assertNotIn("GetAgentCard", text)
 
-    def test_baseline_grants_workload_tokens_for_this_runtime_and_denies_user_id_tokens(self) -> None:
+    def test_baseline_allows_all_three_workload_token_actions_for_this_runtime_and_has_no_deny(self) -> None:
+        """The templates match the AWS sample execution role: all three actions, no Deny."""
         baseline = statements("runtime-execution-baseline-policy.json")
 
         allow = baseline["WorkloadIdentityTokensForThisRuntimeOnly"]
+        self.assertEqual(allow["Effect"], "Allow")
         self.assertEqual(
             sorted(as_list(allow["Action"])),
-            ["bedrock-agentcore:GetWorkloadAccessToken", "bedrock-agentcore:GetWorkloadAccessTokenForJWT"],
+            [
+                "bedrock-agentcore:GetWorkloadAccessToken",
+                "bedrock-agentcore:GetWorkloadAccessTokenForJWT",
+                "bedrock-agentcore:GetWorkloadAccessTokenForUserId",
+            ],
         )
-        resources = as_list(allow["Resource"])
-        self.assertTrue(all("workload-identity-directory/default" in r for r in resources))
-        self.assertTrue(any(r.endswith("/workload-identity/${RUNTIME_NAME}-*") for r in resources))
-        self.assertNotIn("*", resources)
+        self.assertEqual(
+            as_list(allow["Resource"]),
+            [
+                "arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:workload-identity-directory/default",
+                "arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:workload-identity-directory/default"
+                "/workload-identity/${RUNTIME_NAME}-*",
+            ],
+        )
+        for path in sorted(POLICIES.glob("*.json")):
+            effects = {s["Effect"] for s in json.loads(path.read_text())["Statement"]}
+            self.assertNotIn("Deny", effects, path.name)
 
-        deny = baseline["DenyWorkloadIdentityTokenForCallerSuppliedUserId"]
-        self.assertEqual(deny["Effect"], "Deny")
-        self.assertEqual(as_list(deny["Action"]), ["bedrock-agentcore:GetWorkloadAccessTokenForUserId"])
-        allowed_actions = {
-            a
-            for s in load("runtime-execution-baseline-policy.json")["Statement"]
-            if s["Effect"] == "Allow"
-            for a in as_list(s["Action"])
-        }
-        self.assertNotIn("bedrock-agentcore:GetWorkloadAccessTokenForUserId", allowed_actions)
+    def test_only_the_baseline_policy_grants_workload_tokens(self) -> None:
+        for path in sorted(POLICIES.glob("*.json")):
+            if path.name != "runtime-execution-baseline-policy.json":
+                self.assertNotIn("WorkloadAccessToken", path.read_text(), path.name)
 
     def test_placeholders_are_the_documented_ones(self) -> None:
         documented = {
