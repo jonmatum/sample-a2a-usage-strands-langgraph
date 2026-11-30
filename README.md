@@ -14,9 +14,13 @@ Caller
       → AgentCard discovery
       → A2A task submission
           → Strands specialist
-              → input-required
+              → input-required   (deterministic rehearsal only)
               → streamed artifacts
               → completed
+      → routes on the remote task state:
+          input-required → resume the same task
+          completed      → finish
+          failed, canceled, rejected → report an error
 ```
 
 ## What this sample demonstrates
@@ -27,7 +31,8 @@ Caller
 - Named artifacts instead of a single opaque response.
 - Framework independence: LangGraph coordinates; Strands specializes.
 - Deterministic local rehearsal and optional Bedrock-backed Strands practice.
-- Account-free AgentCore templates for deploying the same pattern with `AWS_IAM` authentication.
+- LangGraph conditional edges that route on the remote task state.
+- Account-free AgentCore templates that demonstrate IAM-secured delegation and named artifacts with `AWS_IAM` authentication. The `input-required` and resume lifecycle is shown by the local demo only. See [`agentcore/README.md`](agentcore/README.md#what-this-path-demonstrates).
 
 ## Prerequisites
 
@@ -57,18 +62,33 @@ uv run python talk/langgraph_researcher.py \
   --prompt "Design a document retrieval architecture for a curated knowledge catalog."
 ```
 
-The terminal shows the protocol flow directly:
+The terminal shows the protocol flow directly. Task and context IDs are random per run:
 
 ```text
-[discovery] fetching AgentCard
+[discovery] fetching AgentCard from http://127.0.0.1:9000
+[discovery] found Strands A2A Specialist; streaming=True
 [task] submitting A2A task
-[state] input-required
+[state] input-required; task=<task-id>; context=<context-id>
 [resume] sending document profile on the same task and context
-[artifact] architecture-rationale
-[artifact] cdk-guidance
-[artifact] decision-summary
+[state] remote task completed with final artifacts
+
+AgentCard: Strands A2A Specialist (http://127.0.0.1:9000)
+
+First A2A exchange
+[task] <task-id> — submitted
+[state] working
+[state] input-required
+
+Resumed A2A exchange
+[task] <task-id> — working
+[state] working
+[artifact] architecture-rationale: A compact knowledge catalog needs metadata filters and an A2A boundary between the coordinator and specialist.
+[artifact] cdk-guidance: Create only the private catalog storage and least-privilege access needed for the demo.
+[artifact] decision-summary: LangGraph and Strands collaborated through AgentCard discovery, task state, and artifacts—not shared framework internals.
 [state] completed
 ```
+
+If the remote task ends in `failed`, `canceled`, or `rejected`, or the resume does not complete, the coordinator prints an `[error]` line and exits with status 1.
 
 ## Optional local Bedrock mode
 
@@ -78,7 +98,7 @@ The local specialist can use Amazon Bedrock instead of deterministic rehearsal o
 uv run python talk/strands_analyst.py --model bedrock
 ```
 
-This mode uses `global.anthropic.claude-sonnet-5`, requires local AWS credentials and model access, and may incur inference charges. The global inference profile can route inference outside the request Region; use a regional or geographic profile where data residency requires it.
+This mode uses `global.anthropic.claude-sonnet-5`, requires local AWS credentials and model access, and may incur inference charges. The Strands executor in this mode emits `input-required` only when an agent raises an interrupt, and this sample's agent does not, so the task completes directly (checked in the installed Strands 1.64 source and with a stub executor; not run against real Bedrock). The same coordinator command works: the LangGraph conditional edge sees `completed` after the first request and finishes without a resume step, so the output has no `[resume]` line and no "Resumed A2A exchange" section. The global inference profile can route inference outside the request Region; use a regional or geographic profile where data residency requires it.
 
 ## AgentCore deployment templates
 
@@ -88,11 +108,15 @@ See [`agentcore/README.md`](agentcore/README.md) for non-production deployment p
 
 The local deterministic rehearsal has no AWS charges. Optional Bedrock and AgentCore use can incur service, logging, and deployment-resource charges. Review the linked pricing guidance before deployment and use the cleanup steps in [`agentcore/README.md`](agentcore/README.md) when you are finished.
 
-## Tests
+## Tests and checks
 
 ```zsh
 uv run python -m unittest discover -s tests -v
+uv run ruff check .
+uv run ruff format --check .
 ```
+
+The root tests include an in-process end-to-end lifecycle test that runs the LangGraph coordinator against the specialist app through `httpx.ASGITransport`. The AgentCore coordinator is a separate project with its own tests; see [`agentcore/README.md`](agentcore/README.md#run-the-coordinator-tests). CI runs both on every pull request.
 
 ## Optional sample catalog
 
