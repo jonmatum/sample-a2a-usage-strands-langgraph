@@ -9,7 +9,6 @@ from strands import Agent
 from strands.models.bedrock import BedrockModel
 from strands.multiagent.a2a.executor import StrandsA2AExecutor
 
-
 MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "global.anthropic.claude-sonnet-5")
 
 # A2A callers see the AgentCard, task states, and artifacts. They do not see

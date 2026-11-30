@@ -14,10 +14,10 @@ endpoint; a managed runtime provides the authenticated version when deployed.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from typing import Literal
 
 import uvicorn
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.apps import A2AStarletteApplication
 from a2a.server.events import EventQueue
@@ -25,6 +25,7 @@ from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
 from a2a.types import AgentCapabilities, AgentCard, AgentSkill, TaskState, TextPart
 from a2a.utils import get_message_text, new_agent_text_message, new_task
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from strands import Agent
 from strands.models.bedrock import BedrockModel
 from strands.multiagent.a2a.executor import StrandsA2AExecutor
@@ -38,6 +39,16 @@ except ImportError:  # Supports direct `python talk/strands_analyst.py` executio
 # The optional local Bedrock path uses a public model identifier, not a secret.
 BEDROCK_MODEL_ID = "global.anthropic.claude-sonnet-5"
 ModelMode = Literal["rehearsal", "bedrock"]
+
+# Wire contract with the coordinator: a follow-up message containing this text
+# counts as the requested document profile. The coordinator spells the same
+# string itself because the two agents intentionally share no code; a test
+# keeps both spellings equal.
+DOCUMENT_PROFILE_SENTINEL = "Document profile:"
+
+# Loopback names only. Tests pass "testserver" explicitly; production code must
+# not accept it.
+DEFAULT_ALLOWED_HOSTS = ("127.0.0.1", "localhost")
 
 
 def build_bedrock_strands_agent() -> Agent:
@@ -85,7 +96,7 @@ class DeterministicA2AExecutor(AgentExecutor):
         )
 
         # STATE 2: the A2A lesson. The agent requires data rather than guessing.
-        if "Document profile:" not in query:
+        if DOCUMENT_PROFILE_SENTINEL not in query:
             await updater.update_status(
                 TaskState.input_required,
                 message=new_agent_text_message(
@@ -110,9 +121,7 @@ class DeterministicA2AExecutor(AgentExecutor):
         await updater.add_artifact(
             name="cdk-guidance",
             parts=[
-                TextPart(
-                    text="Create only the private catalog storage and least-privilege access needed for the demo."
-                )
+                TextPart(text="Create only the private catalog storage and least-privilege access needed for the demo.")
             ],
         )
         await updater.add_artifact(
@@ -138,15 +147,32 @@ class DeterministicA2AExecutor(AgentExecutor):
         await updater.update_status(TaskState.canceled, final=True)
 
 
-def build_app(port: int = 9000, model_mode: ModelMode = "rehearsal"):
+def build_app(
+    port: int = 9000,
+    model_mode: ModelMode = "rehearsal",
+    allowed_hosts: Sequence[str] = DEFAULT_ALLOWED_HOSTS,
+    executor_override: AgentExecutor | None = None,
+):
     """Build the local A2A server and publish its AgentCard.
 
     `model_mode` is the intentional fork between deterministic protocol teaching
-    and optional local Sonnet 5 practice.
+    and optional local Sonnet 5 practice. `allowed_hosts` defaults to loopback
+    names. `executor_override` is a test seam that replaces the executor while
+    keeping the rest of the app identical.
     """
-    if model_mode == "bedrock":
+    if executor_override is not None:
+        executor: AgentExecutor = executor_override
+        skills = [
+            AgentSkill(
+                id="test-executor",
+                name="Test executor",
+                description="Injected executor used by tests.",
+                tags=["test"],
+            )
+        ]
+    elif model_mode == "bedrock":
         # Real model mode: Strands turns model output and tool calls into A2A events.
-        executor: AgentExecutor = StrandsA2AExecutor(
+        executor = StrandsA2AExecutor(
             build_bedrock_strands_agent(),
             enable_a2a_compliant_streaming=True,
         )
@@ -188,7 +214,7 @@ def build_app(port: int = 9000, model_mode: ModelMode = "rehearsal"):
     # rejects hostile Host headers, including DNS-rebinding attempts from a browser.
     app.add_middleware(
         TrustedHostMiddleware,
-        allowed_hosts=["127.0.0.1", "localhost", "testserver"],
+        allowed_hosts=list(allowed_hosts),
     )
     return app
 

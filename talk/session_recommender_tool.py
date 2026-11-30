@@ -64,10 +64,7 @@ def search_sessions(query: str, limit: int = MAX_RESULTS) -> list[dict[str, Any]
         if score:
             ranked.append((score, session))
 
-    return [
-        session
-        for _, session in sorted(ranked, key=lambda item: (-item[0], item[1]["sessionId"]))[:limit]
-    ]
+    return [session for _, session in sorted(ranked, key=lambda item: (-item[0], item[1]["sessionId"]))[:limit]]
 
 
 @tool
